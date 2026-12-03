@@ -37,7 +37,12 @@ struct HotkeyAction {
 /// Enumerates keyboard input devices, listens for key events, and sends
 /// matching commands through the provided channel. Retries with exponential
 /// backoff if no keyboards are found yet (common on boot when the daemon
-/// starts before input devices are fully initialized). Runs until dropped.
+/// starts before input devices are fully initialized). After the first
+/// successful enumeration it keeps watching: devices whose listener task
+/// ended (a suspend/resume cycle can take the node away and hand it back
+/// under a new name, which is exactly what T2 Macs do to their keyboards)
+/// are reaped, and every [`RESCAN_INTERVAL`] any enumerated keyboard that is
+/// not currently listened to is opened again. Never returns.
 pub async fn start_hotkey_listener(
     config: &HotkeyConfig,
     llm_commands: &[LlmCommandConfig],
@@ -50,6 +55,17 @@ pub async fn start_hotkey_listener(
         debug!("no hotkeys configured");
         return;
     }
+
+    let bindings: Vec<(Vec<Key>, Key, Command)> = actions
+        .iter()
+        .map(|a| {
+            (
+                a.binding.modifiers.clone(),
+                a.binding.trigger,
+                a.command.clone(),
+            )
+        })
+        .collect();
 
     // Find keyboard input devices, retrying with backoff on boot.
     let mut delay = HOTKEY_INITIAL_DELAY;
@@ -96,27 +112,95 @@ pub async fn start_hotkey_listener(
         devices.len()
     );
 
-    // Spawn a listener task for each device.
-    for device in devices {
-        let name = device.name().unwrap_or("unknown").to_string();
-        let actions_clone: Vec<(Vec<Key>, Key, Command)> = actions
-            .iter()
-            .map(|a| {
-                (
-                    a.binding.modifiers.clone(),
-                    a.binding.trigger,
-                    a.command.clone(),
-                )
-            })
-            .collect();
-        let tx = cmd_tx.clone();
+    // One listening task per device node, keyed by path. The supervisor
+    // below reopens any path a live task no longer holds once it reappears,
+    // so a device that vanishes for the duration of a suspend costs the
+    // seconds it is gone, not the session.
+    let mut tasks: HashMap<PathBuf, (String, tokio::task::JoinHandle<()>)> = HashMap::new();
+    for (path, device) in devices {
+        spawn_listener(&mut tasks, path, device, &bindings, &cmd_tx);
+    }
 
-        tokio::spawn(async move {
-            if let Err(e) = listen_device(device, &actions_clone, tx).await {
-                debug!("hotkey listener for '{name}' stopped: {e}");
+    loop {
+        tokio::time::sleep(RESCAN_INTERVAL).await;
+
+        tasks.retain(|path, (name, task)| {
+            if task.is_finished() {
+                warn!(
+                    "hotkey listener for '{name}' ({}) ended — will listen again when the node returns",
+                    path.display()
+                );
+                false
+            } else {
+                true
             }
         });
+
+        let enumerated = match tokio::task::spawn_blocking(enumerate_keyboards).await {
+            Ok(Ok(devices)) => devices,
+            Ok(Err(e)) => {
+                debug!("hotkey rescan found nothing: {e}");
+                continue;
+            }
+            Err(e) => {
+                debug!("hotkey rescan failed: {e}");
+                continue;
+            }
+        };
+
+        let listening: HashSet<PathBuf> = tasks.keys().cloned().collect();
+        let enumerated_paths: Vec<PathBuf> = enumerated.iter().map(|(p, _)| p.clone()).collect();
+        for (path, device) in enumerated
+            .into_iter()
+            .filter(|(p, _)| paths_to_open(&listening, &enumerated_paths).contains(p))
+        {
+            info!(
+                "hotkey: keyboard '{}' ({}) is new or back — listening",
+                device.name().unwrap_or("unknown"),
+                path.display()
+            );
+            spawn_listener(&mut tasks, path, device, &bindings, &cmd_tx);
+        }
     }
+}
+
+/// How often the supervisor re-enumerates input devices. Directory reads at
+/// this rate cost nothing, and a keyboard that came back after a resume is
+/// heard again within a few seconds.
+const RESCAN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Enumerated keyboard paths this supervisor is not currently listening to.
+/// A dead task is already out of `listening` (its path gets re-enumerated
+/// with the same or a new node name); a vanished device is simply absent
+/// from `enumerated`, so nothing churns while it is gone.
+fn paths_to_open(listening: &HashSet<PathBuf>, enumerated: &[PathBuf]) -> Vec<PathBuf> {
+    enumerated
+        .iter()
+        .filter(|path| !listening.contains(*path))
+        .cloned()
+        .collect()
+}
+
+/// Spawn one [`listen_device`] task per keyboard node and record it.
+fn spawn_listener(
+    tasks: &mut HashMap<PathBuf, (String, tokio::task::JoinHandle<()>)>,
+    path: PathBuf,
+    device: Device,
+    bindings: &[(Vec<Key>, Key, Command)],
+    cmd_tx: &mpsc::Sender<Command>,
+) {
+    let name = device.name().unwrap_or("unknown").to_string();
+    let actions_clone = bindings.to_vec();
+    let tx = cmd_tx.clone();
+    let task = {
+        let name = name.clone();
+        tokio::spawn(async move {
+            if let Err(e) = listen_device(device, &actions_clone, tx).await {
+                warn!("hotkey listener for '{name}' stopped: {e}");
+            }
+        })
+    };
+    tasks.insert(path, (name, task));
 }
 
 /// Build the dispatch table: every set `[hotkeys]` field, every
@@ -265,7 +349,7 @@ pub fn any_modifier_down(keys: &AttributeSetRef<Key>) -> bool {
 ///
 /// Opens each device without grabbing it. Used by the hotkey listener; the
 /// injection path uses the incremental [`KeyboardCache`] instead.
-fn enumerate_keyboards() -> anyhow::Result<Vec<Device>> {
+fn enumerate_keyboards() -> anyhow::Result<Vec<(PathBuf, Device)>> {
     let input_dir = Path::new("/dev/input");
 
     if !input_dir.exists() {
@@ -279,7 +363,7 @@ fn enumerate_keyboards() -> anyhow::Result<Vec<Device>> {
             continue;
         }
         if let Some(device) = open_keyboard(&path) {
-            keyboards.push(device);
+            keyboards.push((path, device));
         }
     }
 
@@ -847,5 +931,46 @@ mod tests {
         assert!(is_event_node(Path::new("/dev/input/event12")));
         assert!(!is_event_node(Path::new("/dev/input/mice")));
         assert!(!is_event_node(Path::new("/dev/input/by-id")));
+    }
+
+    /// The resume bug in one line: the T2 keyboard node is gone while the
+    /// laptop sleeps and comes back (often under a new `eventN` name), and
+    /// the listener enumerated devices exactly once at startup. The supervisor
+    /// rescans and must open every enumerated keyboard it is not currently
+    /// listening to, and only those.
+    #[test]
+    fn rescan_opens_new_and_returned_devices_only() {
+        let p = |n: &str| PathBuf::from(n);
+        let listening: HashSet<PathBuf> =
+            [p("/dev/input/event0"), p("/dev/input/event3")].into();
+        // event3 died and its handle was reaped (so it is absent from
+        // listening); event0 is alive; event5 is the re-enumerated keyboard.
+        let enumerated = vec![p("/dev/input/event0"), p("/dev/input/event5")];
+        assert_eq!(
+            paths_to_open(&listening, &enumerated),
+            vec![p("/dev/input/event5")]
+        );
+    }
+
+    /// A rescan with nothing new opens nothing: the hot path runs every few
+    /// seconds and must not churn open fds on a stable system.
+    #[test]
+    fn rescan_with_stable_devices_opens_nothing() {
+        let p = |n: &str| PathBuf::from(n);
+        let listening: HashSet<PathBuf> =
+            [p("/dev/input/event0"), p("/dev/input/event4")].into();
+        let enumerated = vec![p("/dev/input/event4"), p("/dev/input/event0")];
+        assert!(paths_to_open(&listening, &enumerated).is_empty());
+    }
+
+    /// Every listed device counts, even a device that vanished from /dev
+    /// while still open keeps its fd — vanished paths are simply not in the
+    /// enumeration, so nothing is reopened for them.
+    #[test]
+    fn rescan_ignores_listening_devices_that_vanished() {
+        let p = |n: &str| PathBuf::from(n);
+        let listening: HashSet<PathBuf> = [p("/dev/input/event1")].into();
+        let enumerated: Vec<PathBuf> = vec![];
+        assert!(paths_to_open(&listening, &enumerated).is_empty());
     }
 }
