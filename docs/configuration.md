@@ -352,8 +352,10 @@ it free-form context, such as `"Speech is in English or Spanish. Transcribe in t
 spoken; never translate."`, which helps keep whisper from translating mixed-language speech.
 Groq, OpenAI, local whisper, `asr-sidecar` and `openai-realtime` (with every model but
 `gpt-realtime-whisper`) get both as one prompt. Deepgram takes the vocabulary as keyterms
-(Nova-3 and Flux models only) and no prompt, and `openai-compatible-realtime` sends neither;
-whisrs warns when a key goes to a backend that drops it.
+(Nova-3 and Flux models only) and no prompt. For `openai-compatible-realtime` it depends on
+the profile: `profile = "llamacpp"` (llama.cpp and radiance servers) sends the prompt as
+`session.audio.input.transcription.prompt`, while the flat `lemonade` profile has no field for
+it and sends neither. whisrs warns when a key goes to a backend or profile that drops it.
 
 Vocabulary terms can also live in `~/.config/whisrs/vocabulary.txt`, for setups where
 `config.toml` is generated and read-only (Nix, chezmoi). Its path is fixed.
