@@ -3441,8 +3441,10 @@ impl Config {
                 model: String,
                 channel: DeepgramHintChannel,
             },
-            /// `openai-compatible-realtime`: `LemonadeSessionUpdate::new`
-            /// takes no prompt argument at all, so both keys are inert.
+            /// `openai-compatible-realtime` on the flat Lemonade profile:
+            /// `LemonadeSessionUpdate::new` takes no prompt argument at all,
+            /// so both keys are inert. (The `llamacpp` profile has a
+            /// transcription slot and is excluded by the gate above.)
             Lemonade,
             /// `openai-realtime` on gpt-realtime-whisper, the model `whisrs
             /// setup` preselects and the only one that takes no prompt.
@@ -3462,7 +3464,19 @@ impl Config {
                 model: self.deepgram_model(),
                 channel: self.deepgram_hint_channel(),
             },
-            "openai-compatible-realtime" => InertPromptCase::Lemonade,
+            // The `llamacpp` profile carries the hint as
+            // `session.audio.input.transcription.prompt`, so neither key is
+            // inert there. Only the flat Lemonade shape has no field for it.
+            "openai-compatible-realtime" => {
+                if self
+                    .openai_compatible_realtime
+                    .as_ref()
+                    .is_some_and(|c| c.profile.trim().eq_ignore_ascii_case("llamacpp"))
+                {
+                    return warnings;
+                }
+                InertPromptCase::Lemonade
+            }
             "openai-realtime" => {
                 let model = self.openai_realtime_model();
                 if !openai_model_supports_prompt(&model) {
@@ -3560,10 +3574,12 @@ impl Config {
                          a nova-3 model to get a hint channel back."
                     ),
                     InertPromptCase::Lemonade => format!(
-                        "[general] prompt is ignored with backend = \"{backend}\": the realtime \
-                         server's session.update carries no prompt field, so the hint never \
-                         reaches the wire. Switch to a backend that sends it (groq, openai, \
-                         asr-sidecar) to use a prompt."
+                        "[general] prompt is ignored with backend = \"{backend}\" on \
+                         [openai-compatible-realtime] profile = \"lemonade\": the flat \
+                         session.update this profile speaks carries no prompt field, so the \
+                         hint never reaches the wire. Set [openai-compatible-realtime] \
+                         profile = \"llamacpp\" to send it (llama.cpp and radiance read it), \
+                         or switch to a backend that sends it (groq, openai, asr-sidecar)."
                     ),
                     InertPromptCase::OpenAiRealtimePromptless { model } => format!(
                         "[general] prompt is ignored with backend = \"{backend}\" on [openai] \
@@ -3607,11 +3623,13 @@ impl Config {
                         | DeepgramHintChannel::Unsupported => "",
                     };
                     Some(format!(
-                        "[general] vocabulary is ignored with backend = \"{backend}\": the \
-                         {terms} term(s) are folded into the transcription prompt, and the \
-                         realtime server's session.update carries no prompt field, so they \
-                         reach nothing. \
-                         Switch to a backend that sends the prompt (groq, openai, \
+                        "[general] vocabulary is ignored with backend = \"{backend}\" on \
+                         [openai-compatible-realtime] profile = \"lemonade\": the {terms} \
+                         term(s) are folded into the transcription prompt, and the flat \
+                         session.update this profile speaks carries no prompt field, so they \
+                         reach nothing. Set [openai-compatible-realtime] profile = \
+                         \"llamacpp\" to send them (llama.cpp and radiance read them), or \
+                         switch to a backend that sends the prompt (groq, openai, \
                          asr-sidecar){deepgram_clause}."
                     ))
                 }
@@ -4214,7 +4232,7 @@ mod tests {
             .split_terminator('.')
             .map(str::trim)
             .filter(|sentence| {
-                ["Switch", "Use ", "Trim"]
+                ["Set", "Switch", "Use ", "Trim"]
                     .iter()
                     .any(|verb| sentence.starts_with(verb))
             })
@@ -6811,6 +6829,11 @@ mod tests {
         /// the realtime and Deepgram arms read it, but it is carried for every
         /// case so the config and the request cannot describe different models.
         model: &'static str,
+        /// For `openai-compatible-realtime`: the `[openai-compatible-realtime]
+        /// profile` the config carries, which is where the prompt gate splits
+        /// (llamacpp sends the hint, lemonade has no field for it). `None`
+        /// keeps the profile `validatable_config` builds.
+        compatible_profile: Option<&'static str>,
         backend: Box<dyn crate::transcription::TranscriptionBackend>,
     }
 
@@ -6863,11 +6886,13 @@ mod tests {
             SendsPromptCase {
                 name: "deepgram",
                 model: "nova-3",
+                compatible_profile: None,
                 backend: Box::new(DeepgramRestBackend::new(String::new(), Default::default())),
             },
             SendsPromptCase {
                 name: "deepgram-streaming",
                 model: "nova-3",
+                compatible_profile: None,
                 backend: Box::new(DeepgramStreamingBackend::new(
                     String::new(),
                     Default::default(),
@@ -6876,11 +6901,13 @@ mod tests {
             SendsPromptCase {
                 name: "groq",
                 model: "whisper-large-v3-turbo",
+                compatible_profile: None,
                 backend: Box::new(GroqBackend::new(String::new())),
             },
             SendsPromptCase {
                 name: "openai",
                 model: "gpt-4o-mini-transcribe",
+                compatible_profile: None,
                 backend: Box::new(OpenAIRestBackend::new(String::new())),
             },
             // Both sides of the per-model split, on one backend struct: the
@@ -6891,16 +6918,19 @@ mod tests {
             SendsPromptCase {
                 name: "openai-realtime",
                 model: "gpt-realtime-whisper",
+                compatible_profile: None,
                 backend: Box::new(OpenAIRealtimeBackend::new(String::new())),
             },
             SendsPromptCase {
                 name: "openai-realtime",
                 model: "gpt-4o-transcribe",
+                compatible_profile: None,
                 backend: Box::new(OpenAIRealtimeBackend::new(String::new())),
             },
             SendsPromptCase {
                 name: "openai-realtime",
                 model: "gpt-live-transcribe",
+                compatible_profile: None,
                 backend: Box::new(OpenAIRealtimeBackend::new(String::new())),
             },
             // The check is `eq_ignore_ascii_case`, so a config that spells
@@ -6909,11 +6939,13 @@ mod tests {
             SendsPromptCase {
                 name: "openai-realtime",
                 model: "GPT-Realtime-Whisper",
+                compatible_profile: None,
                 backend: Box::new(OpenAIRealtimeBackend::new(String::new())),
             },
             SendsPromptCase {
                 name: "openai-compatible-realtime",
                 model: "Whisper-Tiny",
+                compatible_profile: None,
                 backend: Box::new(
                     OpenAiCompatibleRealtimeBackend::new(
                         "ws://localhost:1234/realtime".to_string(),
@@ -6925,6 +6957,24 @@ mod tests {
                     .expect("the same values validatable_config carries"),
                 ),
             },
+            // The same backend on the other profile: `llamacpp` carries the
+            // hint in `session.audio.input.transcription.prompt`, so the gate
+            // has to go quiet and the echo filter has to come on.
+            SendsPromptCase {
+                name: "openai-compatible-realtime",
+                model: "qwen3-asr",
+                compatible_profile: Some("llamacpp"),
+                backend: Box::new(
+                    OpenAiCompatibleRealtimeBackend::new(
+                        "ws://localhost:1234/realtime".to_string(),
+                        "qwen3-asr".to_string(),
+                        "llamacpp".to_string(),
+                        "manual-commit".to_string(),
+                        None,
+                    )
+                    .expect("a profile the backend accepts"),
+                ),
+            },
         ];
         // The aliases are names `validate()` routes too, so the gate has to
         // answer for them as well — `asr`/`vibevoice` reach the sidecar and
@@ -6933,6 +6983,7 @@ mod tests {
             cases.push(SendsPromptCase {
                 name,
                 model: "",
+                compatible_profile: None,
                 backend: Box::new(AsrSidecarBackend::new(
                     "http://127.0.0.1:8765/transcribe".to_string(),
                     None,
@@ -6948,6 +6999,7 @@ mod tests {
             cases.push(SendsPromptCase {
                 name,
                 model: "",
+                compatible_profile: None,
                 backend: Box::new(
                     crate::transcription::local_whisper::LocalWhisperBackend::new(String::new()),
                 ),
@@ -6991,6 +7043,17 @@ mod tests {
             }
 
             let mut config = inert_prompt_config(case.name);
+            // A case can pin the compatible-realtime profile; without this the
+            // config would always describe the profile `validatable_config`
+            // builds, and the gate's answer would be about a profile the case
+            // is not testing.
+            if let Some(profile) = case.compatible_profile {
+                config
+                    .openai_compatible_realtime
+                    .as_mut()
+                    .expect("validatable_config populates the section")
+                    .profile = profile.to_string();
+            }
             // One model, read by both sides: the gate resolves it from the
             // config, the impl reads it off the request.
             if !case.model.is_empty() {

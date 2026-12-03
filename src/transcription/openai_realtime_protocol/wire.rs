@@ -240,16 +240,37 @@ struct LlamaCppAudioConfig {
 #[derive(Debug, Serialize)]
 struct LlamaCppInputConfig {
     format: AudioInputFormatConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcription: Option<LlamaCppTranscriptionConfig>,
+}
+
+/// The transcription-hint slot: servers that read one (radiance, and the
+/// OpenAI-shape servers this profile mirrors) bias the model toward the words
+/// in `prompt`; servers that do not read it ignore the object.
+#[derive(Debug, Serialize)]
+struct LlamaCppTranscriptionConfig {
+    prompt: String,
 }
 
 impl LlamaCppSessionUpdate {
-    pub(crate) fn new(model: &str, turn_detection: TurnDetectionMode, sample_rate: u32) -> Self {
+    pub(crate) fn new(
+        model: &str,
+        turn_detection: TurnDetectionMode,
+        sample_rate: u32,
+        prompt: Option<&str>,
+    ) -> Self {
         let turn_detection = match turn_detection {
             TurnDetectionMode::ServerVad => Some(LemonadeTurnDetectionConfig {
                 detection_type: "server_vad".to_string(),
             }),
             TurnDetectionMode::ManualCommit => None,
         };
+        let transcription = prompt
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| LlamaCppTranscriptionConfig {
+                prompt: p.to_string(),
+            });
 
         Self {
             msg_type: "session.update".to_string(),
@@ -262,6 +283,7 @@ impl LlamaCppSessionUpdate {
                             format_type: "audio/pcm".to_string(),
                             rate: sample_rate,
                         },
+                        transcription,
                     },
                 },
             },
@@ -370,5 +392,41 @@ mod tests {
         let json = r#"{"type": "session.created"}"#;
         let msg: ServerMessage = serde_json::from_str(json).unwrap();
         assert_eq!(msg.msg_type, "session.created");
+    }
+
+    /// The llama.cpp/radiance profile carries a hotword hint the same place
+    /// radiance reads it from: `session.audio.input.transcription.prompt`.
+    /// Without this field the `[general] vocabulary` is inert on streaming
+    /// backends and Fachwörter like "Jira" survive only by luck.
+    #[test]
+    fn llamacpp_session_update_carries_prompt_in_audio_input_transcription() {
+        let msg = LlamaCppSessionUpdate::new(
+            "qwen3-asr",
+            TurnDetectionMode::ManualCommit,
+            16000,
+            Some("Jira, Confluence"),
+        );
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(
+            json["session"]["audio"]["input"]["transcription"]["prompt"],
+            "Jira, Confluence"
+        );
+    }
+
+    /// With no hint configured the wire format must stay byte-for-byte what
+    /// it was before transcription hints existed, so llama.cpp servers that
+    /// are strict about session fields keep working.
+    #[test]
+    fn llamacpp_session_update_omits_transcription_object_without_prompt() {
+        let msg = LlamaCppSessionUpdate::new(
+            "qwen3-asr",
+            TurnDetectionMode::ServerVad,
+            16000,
+            None,
+        );
+        let json = serde_json::to_value(&msg).unwrap();
+        assert!(json["session"]["audio"]["input"]
+            .get("transcription")
+            .is_none());
     }
 }

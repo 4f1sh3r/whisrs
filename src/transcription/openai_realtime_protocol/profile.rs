@@ -102,6 +102,7 @@ impl OpenAiRealtimeProfile {
                 model,
                 turn_detection,
                 self.input_sample_rate(),
+                prompt,
             ))?,
         };
         Ok(value)

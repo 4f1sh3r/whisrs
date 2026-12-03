@@ -147,16 +147,15 @@ impl TranscriptionBackend for OpenAiCompatibleRealtimeBackend {
         true
     }
 
-    // Statically false for both profiles this backend accepts, exactly like
-    // Deepgram. Neither wire format carries a prompt: `session_update` builds
-    // `LemonadeSessionUpdate::new(model, turn_detection)` for `Lemonade`, and
-    // `LlamaCppSessionUpdate::new`, which carries only the model, the turn
-    // detection and the input rate, for `LlamaCpp`. The engine passes
-    // `request.prompt` down, but both drop it on the floor, so a non-empty
-    // `[general] vocabulary` here would otherwise get real transcripts
+    // `llamacpp` carries the hint as
+    // `session.audio.input.transcription.prompt` (radiance and OpenAI-shape
+    // servers bias on it; strict servers that know no such field never see
+    // it, because the object is skipped when no prompt is configured). The
+    // flat Lemonade shape has no prompt field at all, so a `[general]
+    // vocabulary` there stays inert and real transcripts must not be
     // discarded as echoes of a prompt that was never sent.
     fn sends_prompt(&self, _config: &TranscriptionConfig) -> bool {
-        false
+        matches!(self.profile, OpenAiRealtimeProfile::LlamaCpp)
     }
 
     // Whatever the configured profile's delta mode implies: `lemonade` sends
@@ -253,20 +252,24 @@ mod tests {
     }
 
     /// `lemonade` forwards completed utterances, so queued ones need a space
-    /// between them; `llamacpp` forwards append deltas as they arrive. Neither
-    /// wire format has a prompt field, so the echo filter stays off for both.
+    /// between them; `llamacpp` forwards append deltas as they arrive. The
+    /// `llamacpp` wire carries the hint in
+    /// `session.audio.input.transcription.prompt`, so its echo filter is on;
+    /// the flat Lemonade shape has no prompt field and stays off.
     #[test]
-    fn accepted_profiles_pick_stream_text_and_send_no_prompt() {
-        for (profile, expected, stream_text) in [
+    fn accepted_profiles_pick_stream_text_and_the_prompt_gate() {
+        for (profile, expected, stream_text, sends_prompt) in [
             (
                 "lemonade",
                 OpenAiRealtimeProfile::Lemonade,
                 StreamText::Phrases,
+                false,
             ),
             (
                 "llamacpp",
                 OpenAiRealtimeProfile::LlamaCpp,
                 StreamText::Fragments,
+                true,
             ),
         ] {
             let backend = OpenAiCompatibleRealtimeBackend::new(
@@ -280,9 +283,10 @@ mod tests {
 
             assert_eq!(backend.profile, expected, "{profile}: profile");
             assert_eq!(backend.stream_text(), stream_text, "{profile}: stream text");
-            assert!(
-                !backend.sends_prompt(&test_request()),
-                "{profile}: sends no prompt"
+            assert_eq!(
+                backend.sends_prompt(&test_request()),
+                sends_prompt,
+                "{profile}: sends_prompt"
             );
         }
     }
